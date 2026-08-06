@@ -9,7 +9,7 @@ import {
   ClipboardList,
   CreditCard,
   Edit3,
-  Heart,
+  Eye,
   Home,
   LayoutDashboard,
   LogIn,
@@ -54,11 +54,28 @@ const orderStatuses: OrderStatus[] = [
   'Refunded',
 ];
 
+function statusesForOrderType(orderType: OrderType): OrderStatus[] {
+  const shared: OrderStatus[] = [
+    'Pending',
+    'Confirmed',
+    'Preparing',
+  ];
+  const fulfillment: Record<OrderType, OrderStatus[]> = {
+    dine_in: ['Ready to Serve'],
+    pickup: ['Ready for Pickup'],
+    delivery: ['Out for Delivery'],
+  };
+  return [...shared, ...fulfillment[orderType], 'Completed', 'Cancelled', 'Refunded'];
+}
+
+function statusClassName(status: OrderStatus) {
+  return status.toLowerCase().replaceAll(' ', '-');
+}
+
 const adminTabs = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'orders', label: 'Orders', icon: ClipboardList },
   { id: 'products', label: 'Products', icon: Package },
-  { id: 'inventory', label: 'Inventory', icon: Truck },
   { id: 'reports', label: 'Reports', icon: BarChart3 },
   { id: 'settings', label: 'Settings', icon: Settings },
 ] as const;
@@ -110,6 +127,7 @@ const defaultStore: StoreBrand = {
   name: business.name,
   logo: business.logo,
   tagline: business.tagline,
+  logoImage: '/sora-logo.svg',
   heroFeatureOneLabel: 'Signature',
   heroFeatureOneTitle: 'Cheesy Takoyaki',
   heroFeatureOneImage: 'https://images.unsplash.com/photo-1645696301019-35adcc18fc21?auto=format&fit=crop&w=900&q=80',
@@ -255,6 +273,12 @@ function enabledPaymentMethods(store: StoreBrand): PaymentMethod[] {
   ].filter(Boolean) as PaymentMethod[];
 }
 
+function enabledPaymentMethodsForOrderType(store: StoreBrand, orderType: OrderType): PaymentMethod[] {
+  const methods = enabledPaymentMethods(store);
+  if (orderType === 'dine_in') return methods;
+  return methods.filter((method) => method !== 'cash');
+}
+
 function isValidEmail(email: string) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/i.test(email.trim());
 }
@@ -265,6 +289,11 @@ function isValidPhilippineMobile(mobile: string) {
 
 function isFilled(value?: string) {
   return Boolean(value?.trim());
+}
+
+function isPositiveInteger(value?: string) {
+  const trimmed = value?.trim() ?? '';
+  return /^\d+$/.test(trimmed) && Number(trimmed) > 0;
 }
 
 function validateCheckout(
@@ -281,7 +310,15 @@ function validateCheckout(
   if (store.onlineClosed) errors.push('Online ordering is temporarily closed.');
   if (cart.length < 1) errors.push('Your cart is empty.');
   if (!enabledOrderTypes(store).includes(orderType)) errors.push(`${displayOrderType(orderType)} is currently disabled.`);
-  if (!enabledPaymentMethods(store).includes(paymentMethod)) errors.push('Selected payment method is currently disabled.');
+  if (!enabledPaymentMethodsForOrderType(store, orderType).includes(paymentMethod)) {
+    errors.push(
+      orderType === 'pickup'
+        ? 'Pickup orders require payment first. Cash upon pickup is not available.'
+        : orderType === 'delivery'
+          ? 'Delivery orders require payment first or payment arranged through the store Facebook page.'
+          : 'Selected payment method is currently disabled.',
+    );
+  }
   if (totals.subtotal < store.minimumOrder) errors.push(`Minimum order is ${peso.format(store.minimumOrder)}.`);
   if (!isFilled(details.name)) errors.push('Customer name is required.');
 
@@ -292,7 +329,7 @@ function validateCheckout(
     if (details.mobile && !isValidPhilippineMobile(details.mobile)) errors.push('Enter a valid Philippine mobile number, like 09171234567.');
   }
 
-  if (orderType === 'dine_in' && !isFilled(details.tableNumber)) errors.push('Table number is required for dine-in orders.');
+  if (orderType === 'dine_in' && !isPositiveInteger(details.tableNumber)) errors.push('Table number must be a positive whole number.');
   if (orderType === 'pickup' && !isFilled(details.pickupAt)) errors.push('Preferred pickup date and time is required.');
   if (orderType === 'delivery') {
     if (!isFilled(details.address)) errors.push('Complete delivery address is required.');
@@ -307,7 +344,7 @@ function validateCheckout(
 
 function paymentLabel(paymentMethod: PaymentMethod, orderType: OrderType) {
   if (paymentMethod === 'cash') {
-    return orderType === 'delivery' ? 'Cash on Delivery' : orderType === 'pickup' ? 'Cash upon Pickup' : 'Cash at Counter';
+    return orderType === 'dine_in' ? 'Cash at Counter' : 'Pay First';
   }
 
   return paymentMethod === 'gcash_online' ? 'GCash Online' : 'Manual GCash';
@@ -386,7 +423,9 @@ function App() {
   const [query, setQuery] = useState('');
   const [menuFilter, setMenuFilter] = useState('all');
   const [cartOpen, setCartOpen] = useState(false);
+  const [cartClosing, setCartClosing] = useState(false);
   const [checkoutOpen, setCheckoutOpen] = useState(false);
+  const [checkoutClosing, setCheckoutClosing] = useState(false);
   const [customerPage, setCustomerPage] = useState<'shop' | 'confirmation'>('shop');
   const [cart, setCart] = useState<CartItem[]>([]);
   const [orders, setOrders] = useState<Order[]>(() => loadSavedOrders());
@@ -401,7 +440,7 @@ function App() {
     const textMatch = `${product.name} ${product.description}`.toLowerCase().includes(query.toLowerCase());
     const filterMatch =
       menuFilter === 'all' ||
-      (menuFilter === 'available' && product.available && product.stock > 0) ||
+      (menuFilter === 'available' && product.available) ||
       (menuFilter === 'featured' && product.featured) ||
       (menuFilter === 'promo' && Boolean(product.promoPrice));
     return categoryMatch && textMatch && filterMatch;
@@ -410,6 +449,7 @@ function App() {
   const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
   const trackedOrder = orders.find(
     (order) =>
+      order.orderType === 'delivery' &&
       order.orderNumber.toLowerCase() === trackingNumber.trim().toLowerCase() &&
       order.details.name.trim().toLowerCase() === trackingName.trim().toLowerCase(),
   );
@@ -422,13 +462,15 @@ function App() {
     if (!savedOrder) return;
 
     setLatestOrder(savedOrder);
-    setTrackingNumber(savedOrder.orderNumber);
-    setTrackingName(savedOrder.details.name);
+    if (savedOrder.orderType === 'delivery') {
+      setTrackingNumber(savedOrder.orderNumber);
+      setTrackingName(savedOrder.details.name);
+    }
     setCustomerPage('confirmation');
   }, [latestOrder, orders]);
 
   useEffect(() => {
-    if (customerPage !== 'confirmation' || !latestOrder) return undefined;
+    if (customerPage !== 'confirmation' || latestOrder?.orderType !== 'delivery') return undefined;
 
     const warnBeforeLeaving = (event: BeforeUnloadEvent) => {
       event.preventDefault();
@@ -452,7 +494,7 @@ function App() {
   }, [productList]);
 
   function addToCart(product: Product) {
-    if (!product.available || product.stock < 1) return;
+    if (!product.available) return;
     const cartItem: CartItem = {
       cartId: `${product.id}-${Date.now()}`,
       product,
@@ -501,14 +543,42 @@ function App() {
     setOrders((current) => [order, ...current]);
     setLatestOrder(order);
     window.localStorage.setItem(latestOrderNumberKey, order.orderNumber);
-    setTrackingNumber(order.orderNumber);
-    setTrackingName(order.details.name);
+    if (order.orderType === 'delivery') {
+      setTrackingNumber(order.orderNumber);
+      setTrackingName(order.details.name);
+    } else {
+      setTrackingNumber('');
+      setTrackingName('');
+    }
     setCart([]);
     setCheckoutOpen(false);
     setCartOpen(false);
     setCustomerPage('confirmation');
     window.setTimeout(() => window.scrollTo({ top: 0, behavior: 'smooth' }), 40);
     return [];
+  }
+
+  function closeCart() {
+    if (cartClosing) return;
+    setCartClosing(true);
+    window.setTimeout(() => {
+      setCartOpen(false);
+      setCartClosing(false);
+    }, 260);
+  }
+
+  function closeCheckout() {
+    if (checkoutClosing) return;
+    setCheckoutClosing(true);
+    window.setTimeout(() => {
+      setCheckoutOpen(false);
+      setCheckoutClosing(false);
+    }, 260);
+  }
+
+  function openCheckout() {
+    setCheckoutOpen(true);
+    closeCart();
   }
 
   return (
@@ -521,7 +591,7 @@ function App() {
               order={latestOrder}
               store={store}
               onBackToMenu={() => {
-                if (!window.confirm('Go back to the food menu? Please make sure you saved or copied your order number first.')) return;
+                if (latestOrder.orderType === 'delivery' && !window.confirm('Go back to the food menu? Please make sure you saved or copied your order number first.')) return;
                 setCustomerPage('shop');
                 window.setTimeout(() => document.getElementById('menu')?.scrollIntoView({ behavior: 'smooth' }), 40);
               }}
@@ -608,12 +678,13 @@ function App() {
           cart={cart}
           updateCartItem={updateCartItem}
           removeCartItem={removeCartItem}
-          onClose={() => setCartOpen(false)}
-          onCheckout={() => setCheckoutOpen(true)}
+          onClose={closeCart}
+          onCheckout={openCheckout}
           store={store}
+          isClosing={cartClosing}
         />
       )}
-      {checkoutOpen && <CheckoutModal cart={cart} store={store} onClose={() => setCheckoutOpen(false)} onSubmit={submitOrder} />}
+      {checkoutOpen && <CheckoutModal cart={cart} store={store} onClose={closeCheckout} onSubmit={submitOrder} isClosing={checkoutClosing} />}
     </div>
   );
 }
@@ -699,7 +770,6 @@ function Header({
         <LogoMark store={store} />
         <span>
           <strong>{store.name}</strong>
-          <small>Quezon City</small>
         </span>
       </a>
       <nav ref={navRef} className="nav-actions" aria-label="Primary" style={navStyle} onMouseLeave={() => setHoveredNav(null)}>
@@ -733,10 +803,6 @@ function Header({
             >
               <Search size={17} /> Track Order
             </a>
-            <button className="cart-button" onClick={onCart} aria-label={`Open cart with ${cartCount} items`}>
-              <ShoppingBag size={19} />
-              <span>{cartCount}</span>
-            </button>
           </>
         )}
         <button
@@ -749,6 +815,12 @@ function Header({
           <ShieldCheck size={17} /> Admin
         </button>
       </nav>
+      {mode === 'shop' && (
+        <button className="cart-button header-cart-button" onClick={onCart} aria-label={`Open cart with ${cartCount} items`}>
+          <ShoppingBag size={19} />
+          <span>{cartCount}</span>
+        </button>
+      )}
     </header>
   );
 }
@@ -838,19 +910,11 @@ function ProductCard({ product, onAdd, index }: { product: Product; onAdd: (prod
       style={{ '--card-index': index } as CSSProperties}
     >
       <div className="product-image">
-        <button className="favorite-button" aria-label={`Favorite ${product.name}`}>
-          <Heart size={19} />
-        </button>
         <img src={product.image} alt={product.name} loading="lazy" />
-        <button disabled={!product.available || product.stock < 1} className="image-cart-button" onClick={() => onAdd(product)}>
-          <ShoppingBasket size={17} /> Add To Cart
-        </button>
       </div>
       <div className="product-body">
         <div>
-          <span className={product.available ? 'availability available' : 'availability unavailable'}>
-            {product.available && product.stock > 0 ? `${product.stock} available` : 'Unavailable'}
-          </span>
+          <span className={product.available ? 'availability available' : 'availability unavailable'}>{product.available ? 'Available' : 'Unavailable'}</span>
           <h3>{product.name}</h3>
           <p>{product.description}</p>
         </div>
@@ -867,6 +931,11 @@ function ProductCard({ product, onAdd, index }: { product: Product; onAdd: (prod
               ))}
             </div>
           </div>
+          {product.available && (
+            <button className="add-to-cart-button" onClick={() => onAdd(product)}>
+              <ShoppingBasket size={17} /> Add To Cart
+            </button>
+          )}
         </div>
       </div>
     </article>
@@ -880,6 +949,7 @@ function CartDrawer({
   onClose,
   onCheckout,
   store,
+  isClosing,
 }: {
   cart: CartItem[];
   updateCartItem: (cartId: string, update: Partial<CartItem>) => void;
@@ -887,12 +957,13 @@ function CartDrawer({
   onClose: () => void;
   onCheckout: () => void;
   store: StoreBrand;
+  isClosing: boolean;
 }) {
   const totals = calculateTotals(cart, 'pickup', 0);
   const checkoutDisabled = cart.length === 0 || store.onlineClosed || enabledOrderTypes(store).length === 0 || totals.subtotal < store.minimumOrder;
   return (
-    <aside className="drawer" aria-label="Shopping cart">
-      <div className="drawer-panel">
+    <aside className={isClosing ? 'drawer is-closing' : 'drawer'} aria-label="Shopping cart">
+      <div className={isClosing ? 'drawer-panel is-closing' : 'drawer-panel'}>
         <div className="drawer-header">
           <h2>Your cart</h2>
           <button className="icon-button" onClick={onClose} aria-label="Close cart">
@@ -1012,7 +1083,7 @@ function CartLine({
             <Minus size={15} />
           </button>
           <span>{item.quantity}</span>
-          <button onClick={() => updateCartItem(item.cartId, { quantity: Math.min(item.product.stock, item.quantity + 1) })}>
+          <button onClick={() => updateCartItem(item.cartId, { quantity: item.quantity + 1 })}>
             <Plus size={15} />
           </button>
           <strong>{peso.format(itemTotal(item))}</strong>
@@ -1030,30 +1101,36 @@ function CheckoutModal({
   store,
   onClose,
   onSubmit,
+  isClosing,
 }: {
   cart: CartItem[];
   store: StoreBrand;
   onClose: () => void;
   onSubmit: (orderType: OrderType, paymentMethod: PaymentMethod, details: CheckoutDetails, deliveryFee: number) => string[];
+  isClosing: boolean;
 }) {
   const orderTypeOptions = enabledOrderTypes(store);
-  const paymentOptions = enabledPaymentMethods(store);
   const [orderType, setOrderType] = useState<OrderType>(orderTypeOptions[0] ?? 'pickup');
-  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(paymentOptions[0] ?? 'cash');
-  const [areaId, setAreaId] = useState(deliveryAreas[0].id);
-  const [details, setDetails] = useState<CheckoutDetails>({ name: '', mobile: '', email: '', barangay: deliveryAreas[0].name, city: 'Quezon City' });
+  const paymentOptions = enabledPaymentMethodsForOrderType(store, orderType);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>(() => enabledPaymentMethodsForOrderType(store, orderTypeOptions[0] ?? 'pickup')[0] ?? 'gcash_manual');
+  const [details, setDetails] = useState<CheckoutDetails>({ name: '', mobile: '', email: '', barangay: '', city: '' });
   const [proofUploaded, setProofUploaded] = useState(false);
+  const [dineInAcknowledged, setDineInAcknowledged] = useState(false);
+  const [placingOrder, setPlacingOrder] = useState(false);
   const [errors, setErrors] = useState<string[]>([]);
-  const selectedArea = deliveryAreas.find((area) => area.id === areaId) ?? deliveryAreas[0];
-  const totals = calculateTotals(cart, orderType, selectedArea.fee);
-  const currentErrors = validateCheckout(cart, store, orderType, paymentMethod, details, selectedArea.fee);
+  const selectedArea = deliveryAreas.find((area) => area.name.trim().toLowerCase() === details.barangay?.trim().toLowerCase()) ?? deliveryAreas[0];
+  const deliveryFee = orderType === 'delivery' ? selectedArea.fee : 0;
+  const totals = calculateTotals(cart, orderType, deliveryFee);
+  const currentErrors = validateCheckout(cart, store, orderType, paymentMethod, details, deliveryFee);
   const proofErrors = paymentMethod === 'gcash_manual' && !proofUploaded ? ['Proof of payment is required for manual GCash.'] : [];
-  const displayedErrors = errors.length > 0 ? errors : [...currentErrors, ...proofErrors];
-  const canSubmit = currentErrors.length === 0 && proofErrors.length === 0;
+  const acknowledgementErrors = orderType === 'dine_in' && !dineInAcknowledged ? ['Please confirm that you will pay at the cashier before staff prepares your order.'] : [];
+  const displayedErrors = errors.length > 0 ? errors : [...currentErrors, ...proofErrors, ...acknowledgementErrors];
+  const canSubmit = currentErrors.length === 0 && proofErrors.length === 0 && acknowledgementErrors.length === 0;
 
   useEffect(() => {
     if (!orderTypeOptions.includes(orderType) && orderTypeOptions[0]) setOrderType(orderTypeOptions[0]);
-    if (!paymentOptions.includes(paymentMethod) && paymentOptions[0]) setPaymentMethod(paymentOptions[0]);
+    const nextPaymentOptions = enabledPaymentMethodsForOrderType(store, orderType);
+    if (!nextPaymentOptions.includes(paymentMethod) && nextPaymentOptions[0]) setPaymentMethod(nextPaymentOptions[0]);
   }, [orderTypeOptions.join(','), paymentOptions.join(','), orderType, paymentMethod]);
 
   function updateDetail(update: Partial<CheckoutDetails>) {
@@ -1062,31 +1139,57 @@ function CheckoutModal({
   }
 
   function placeOrder() {
-    const validationErrors = validateCheckout(cart, store, orderType, paymentMethod, details, selectedArea.fee);
+    if (placingOrder) return;
+    const validationErrors = validateCheckout(cart, store, orderType, paymentMethod, details, deliveryFee);
     const uploadErrors = paymentMethod === 'gcash_manual' && !proofUploaded ? ['Proof of payment is required for manual GCash.'] : [];
-    if (validationErrors.length > 0 || uploadErrors.length > 0) {
-      setErrors([...validationErrors, ...uploadErrors]);
+    const confirmErrors = orderType === 'dine_in' && !dineInAcknowledged ? ['Please confirm that you will pay at the cashier before staff prepares your order.'] : [];
+    if (validationErrors.length > 0 || uploadErrors.length > 0 || confirmErrors.length > 0) {
+      setErrors([...validationErrors, ...uploadErrors, ...confirmErrors]);
       return;
     }
 
-    setErrors(onSubmit(orderType, paymentMethod, details, selectedArea.fee));
+    setPlacingOrder(true);
+    window.setTimeout(() => {
+      const submitErrors = onSubmit(orderType, paymentMethod, details, deliveryFee);
+      setErrors(submitErrors);
+      if (submitErrors.length > 0) setPlacingOrder(false);
+    }, 950);
   }
 
   return (
-    <div className="modal-backdrop">
-      <section className="checkout-modal" aria-label="Checkout">
-        <div className="drawer-header">
-          <h2>Checkout</h2>
+    <div className={isClosing ? 'modal-backdrop is-closing' : 'modal-backdrop'}>
+      <section className={isClosing ? 'checkout-modal is-closing' : 'checkout-modal'} aria-label="Checkout">
+        <div className="drawer-header checkout-header">
+          <div>
+            <span className="checkout-kicker">
+              <ReceiptText size={16} />
+              Secure checkout
+            </span>
+            <h2>Choose how you want your order</h2>
+            <p>Only the needed fields will show for dine-in, pickup, or delivery.</p>
+          </div>
           <button className="icon-button" onClick={onClose} aria-label="Close checkout">
             <X />
           </button>
         </div>
         <div className="checkout-layout">
           <div className="checkout-form">
-            <div className="segmented">
+            <div
+              className="segmented order-type-segmented"
+              style={
+                {
+                  '--order-slider-width': `calc((100% - 12px - ${(orderTypeOptions.length - 1) * 8}px) / ${Math.max(orderTypeOptions.length, 1)})`,
+                  '--order-slider-x': `calc(${Math.max(orderTypeOptions.indexOf(orderType), 0) * 100}% + ${Math.max(orderTypeOptions.indexOf(orderType), 0) * 8}px)`,
+                  '--order-type-count': orderTypeOptions.length,
+                } as CSSProperties
+              }
+            >
               {orderTypeOptions.map((type) => (
-                <button className={orderType === type ? 'active' : ''} onClick={() => setOrderType(type)} key={type}>
-                  {displayOrderType(type)}
+                <button className={orderType === type ? 'order-type-button active' : 'order-type-button'} onClick={() => setOrderType(type)} key={type}>
+                  {type === 'dine_in' && <Home size={17} />}
+                  {type === 'pickup' && <ShoppingBag size={17} />}
+                  {type === 'delivery' && <Truck size={17} />}
+                  <span>{displayOrderType(type)}</span>
                 </button>
               ))}
             </div>
@@ -1101,8 +1204,12 @@ function CheckoutModal({
             {orderType === 'dine_in' && (
               <FormField
                 label="Table number"
+                type="number"
+                min="1"
+                step="1"
+                inputMode="numeric"
                 value={details.tableNumber ?? ''}
-                onChange={(tableNumber) => updateDetail({ tableNumber })}
+                onChange={(tableNumber) => updateDetail({ tableNumber: tableNumber.replace(/[^\d]/g, '') })}
                 required
               />
             )}
@@ -1118,24 +1225,7 @@ function CheckoutModal({
             {orderType === 'delivery' && (
               <>
                 <FormField label="Complete address" value={details.address ?? ''} onChange={(address) => updateDetail({ address })} required />
-                <label>
-                  Barangay
-                  <select
-                    value={areaId}
-                    required
-                    onChange={(event) => {
-                      setAreaId(event.target.value);
-                      const area = deliveryAreas.find((item) => item.id === event.target.value);
-                      updateDetail({ barangay: area?.name ?? '', city: area?.city ?? details.city });
-                    }}
-                  >
-                    {deliveryAreas.map((area) => (
-                      <option value={area.id} key={area.id}>
-                        {area.name} - {peso.format(area.fee)}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <FormField label="Barangay" value={details.barangay ?? ''} onChange={(barangay) => updateDetail({ barangay })} required />
                 <FormField label="City" value={details.city ?? ''} onChange={(city) => updateDetail({ city })} required />
                 <FormField label="Landmark" value={details.landmark ?? ''} onChange={(landmark) => updateDetail({ landmark })} required />
                 <FormField
@@ -1160,12 +1250,22 @@ function CheckoutModal({
               <textarea rows={3} value={details.notes ?? ''} onChange={(event) => updateDetail({ notes: event.target.value })} />
             </label>
             <h3>Payment</h3>
+            {orderType !== 'dine_in' && (
+              <div className="payment-guidance">
+                <ShieldCheck size={18} />
+                <span>
+                  {orderType === 'pickup'
+                    ? 'Pickup orders are pay-first only. Cash upon pickup is disabled to protect the store from unpaid or cancelled orders.'
+                    : 'Delivery orders are pay-first. You may pay online, upload GCash proof, or finish the payment arrangement through the store Facebook page.'}
+                </span>
+              </div>
+            )}
             <div className="payment-grid">
               {paymentOptions.includes('cash') && (
                 <PaymentOption
                   active={paymentMethod === 'cash'}
                   icon={<WalletCards />}
-                  title={orderType === 'delivery' ? 'Cash on Delivery' : orderType === 'pickup' ? 'Cash upon Pickup' : 'Cash at Counter'}
+                  title="Cash at Counter"
                   body="Order remains unpaid until staff collects cash."
                   onClick={() => setPaymentMethod('cash')}
                 />
@@ -1174,7 +1274,7 @@ function CheckoutModal({
                 <PaymentOption
                   active={paymentMethod === 'gcash_online'}
                   icon={<CreditCard />}
-                  title="GCash Online"
+                  title={orderType === 'dine_in' ? 'GCash Online' : 'Pay first with GCash'}
                   body="Test mode only. Paid status requires a verified Xendit webhook."
                   onClick={() => setPaymentMethod('gcash_online')}
                 />
@@ -1183,13 +1283,21 @@ function CheckoutModal({
                 <PaymentOption
                   active={paymentMethod === 'gcash_manual'}
                   icon={<Upload />}
-                  title="Manual GCash"
-                  body="Upload proof. Admin must approve before it is marked paid."
+                  title={orderType === 'delivery' ? 'Manual GCash / Facebook' : 'Manual GCash'}
+                  body={
+                    orderType === 'delivery'
+                      ? 'Upload proof or complete payment instructions with the store on Facebook.'
+                      : 'Upload proof. Admin must approve before it is marked paid.'
+                  }
                   onClick={() => setPaymentMethod('gcash_manual')}
                 />
               )}
             </div>
-            {paymentOptions.length === 0 && <p className="error-text">No payment method is currently enabled.</p>}
+            {paymentOptions.length === 0 && (
+              <p className="error-text">
+                {orderType === 'dine_in' ? 'No payment method is currently enabled.' : 'No pay-first method is enabled for this order type.'}
+              </p>
+            )}
             {paymentMethod === 'gcash_manual' && (
               <div className="gcash-panel">
                 <div className="qr-box">GCash QR</div>
@@ -1232,13 +1340,45 @@ function CheckoutModal({
                 <strong>{peso.format(totals.total)}</strong>
               </div>
             </div>
+            {orderType === 'dine_in' && (
+              <label className="dine-in-confirm-card">
+                <input type="checkbox" checked={dineInAcknowledged} onChange={(event) => setDineInAcknowledged(event.target.checked)} />
+                <span>
+                  <strong>I understand this dine-in order will be prepared after payment at the cashier.</strong>
+                  <small>This helps the store avoid spam or unpaid dine-in orders.</small>
+                </span>
+              </label>
+            )}
             <button
-              className="checkout-button"
-              disabled={!canSubmit}
+              className={placingOrder ? 'checkout-button order-submit-button is-placing' : 'checkout-button order-submit-button'}
+              disabled={!canSubmit || placingOrder}
               onClick={placeOrder}
             >
-              Place test order
+              <span className="checkout-button-bg" aria-hidden="true" />
+              <span className="checkout-button-content">
+                {placingOrder ? (
+                  <>
+                    <span className="order-spinner" aria-hidden="true" />
+                    Placing order
+                  </>
+                ) : (
+                  <>
+                    Place order <ChevronRight size={18} />
+                  </>
+                )}
+              </span>
             </button>
+            {placingOrder && (
+              <div className="placing-order-panel" role="status" aria-live="polite">
+                <span className="placing-orbit" aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+                <strong>Sending your order to the kitchen</strong>
+                <small>Checking totals, payment option, and order details before confirmation.</small>
+              </div>
+            )}
             {displayedErrors.length > 0 && (
               <div className="validation-panel" role="alert">
                 <strong>Please complete these details:</strong>
@@ -1248,7 +1388,7 @@ function CheckoutModal({
               </div>
             )}
             <p className="security-note">
-              In production, Supabase RPC recalculates totals and validates stock before creating the order.
+              In production, Supabase RPC recalculates totals and validates menu availability before creating the order.
             </p>
           </aside>
         </div>
@@ -1263,17 +1403,23 @@ function FormField({
   onChange,
   type = 'text',
   required = false,
+  min,
+  step,
+  inputMode,
 }: {
   label: string;
   value: string;
   onChange: (value: string) => void;
   type?: string;
   required?: boolean;
+  min?: string;
+  step?: string;
+  inputMode?: 'none' | 'text' | 'tel' | 'url' | 'email' | 'numeric' | 'decimal' | 'search';
 }) {
   return (
     <label>
       {label}
-      <input type={type} value={value} required={required} onChange={(event) => onChange(event.target.value)} />
+      <input type={type} min={min} step={step} inputMode={inputMode} value={value} required={required} onChange={(event) => onChange(event.target.value)} />
     </label>
   );
 }
@@ -1319,7 +1465,7 @@ function OrderTracker({
     <aside className="tracker" id="track-order">
       <div className="section-heading compact">
         <span>Track order</span>
-        <h2>Use order number and customer name</h2>
+        <h2>Delivery orders only</h2>
       </div>
       <FormField label="Order number" value={trackingNumber} onChange={setTrackingNumber} />
       <FormField label="Customer name" value={trackingName} onChange={setTrackingName} />
@@ -1360,9 +1506,9 @@ function OrderTracker({
         </div>
       ) : (
         <div className="tracker-help-card">
-          <p className="security-note">Guest tracking requires the matching order number and customer name.</p>
+          <p className="security-note">Guest tracking is available for delivery orders using the matching order number and customer name.</p>
           <strong>Forgot your order number?</strong>
-          <span>Message the store page with your name and order details so staff can help find it.</span>
+          <span>Message the store page with your name and delivery details so staff can help find it.</span>
           {store.messengerUrl.trim() && (
             <a className="secondary-button" href={store.messengerUrl} target="_blank" rel="noreferrer">
               Chat store page
@@ -1426,9 +1572,21 @@ function Confirmation({
               <span>
                 <CheckCircle2 size={16} /> Save or screenshot your order number.
               </span>
-              <span>
-                <Search size={16} /> Track this order using the order number and customer name.
-              </span>
+              {order.orderType === 'dine_in' && (
+                <span>
+                  <WalletCards size={16} /> Please pay at the cashier so staff can start preparing your order.
+                </span>
+              )}
+              {order.orderType === 'dine_in' && (
+                <span>
+                  <Clock3 size={16} /> Wait for staff to call your name when your order is ready.
+                </span>
+              )}
+              {order.orderType === 'delivery' && (
+                <span>
+                  <Search size={16} /> Track this delivery using the order number and customer name.
+                </span>
+              )}
               {order.orderType === 'delivery' && (
                 <span>
                   <ClipboardList size={16} /> Copy the delivery message below and send it to the store Facebook/Messenger page.
@@ -1440,8 +1598,9 @@ function Confirmation({
             <div className="detail-card">
               <strong>Customer info</strong>
               <span>{order.details.name}</span>
-              <span>{order.details.email}</span>
-              <span>{order.details.mobile}</span>
+              {order.details.email && <span>{order.details.email}</span>}
+              {order.details.mobile && <span>{order.details.mobile}</span>}
+              {order.orderType === 'dine_in' && <span>Table {order.details.tableNumber}</span>}
             </div>
             <div className="detail-card">
               <strong>Order info</strong>
@@ -1479,13 +1638,15 @@ function Confirmation({
               </div>
             </div>
           )}
-          <div className="confirmation-actions">
-            <div className="confirmation-action-card">
-              <span>Need updates?</span>
-              <button className="checkout-button" onClick={onTrackOrder}>
-                <Search size={17} /> Track this order
-              </button>
-            </div>
+          <div className={order.orderType === 'delivery' ? 'confirmation-actions' : 'confirmation-actions single-action'}>
+            {order.orderType === 'delivery' && (
+              <div className="confirmation-action-card">
+                <span>Need updates?</span>
+                <button className="checkout-button" onClick={onTrackOrder}>
+                  <Search size={17} /> Track delivery
+                </button>
+              </div>
+            )}
             <div className="confirmation-action-card muted">
               <span>Still hungry?</span>
               <button className="secondary-button" onClick={onBackToMenu}>
@@ -1517,59 +1678,14 @@ function AdminDashboard({
   onBackToShop: () => void;
 }) {
   const [tab, setTab] = useState<AdminTab>('overview');
-  const [inventoryLogs, setInventoryLogs] = useState<InventoryLog[]>(() => loadSavedInventoryLog());
 
   function updateOrderStatus(orderId: string, status: OrderStatus) {
-    const target = orders.find((order) => order.id === orderId);
-    if (!target) return;
-
-    const needsDeduction = shouldDeductInventory(status) && !target.inventoryDeducted;
-    const needsRestore = shouldRestoreInventory(status) && target.inventoryDeducted;
-
-    if (needsDeduction) {
-      const stockShortage = target.items.find((item) => {
-        const product = products.find((entry) => entry.id === item.product.id);
-        return product && product.stock < item.quantity;
-      });
-
-      if (stockShortage) {
-        window.alert(`Not enough stock for ${stockShortage.product.name}. Please adjust inventory before confirming this order.`);
-        return;
-      }
-    }
-
-    if (needsDeduction || needsRestore) {
-      setProducts(
-        products.map((product) => {
-          const orderedQuantity = target.items
-            .filter((item) => item.product.id === product.id)
-            .reduce((sum, item) => sum + item.quantity, 0);
-          if (orderedQuantity === 0) return product;
-          return {
-            ...product,
-            stock: needsDeduction ? product.stock - orderedQuantity : product.stock + orderedQuantity,
-          };
-        }),
-      );
-
-      const logs = target.items.map((item) => ({
-        id: crypto.randomUUID(),
-        productName: item.product.name,
-        quantity: needsDeduction ? -item.quantity : item.quantity,
-        type: needsDeduction ? 'order_confirmed' : 'order_restored',
-        reason: `${target.orderNumber} changed to ${status}`,
-        createdAt: new Date().toISOString(),
-      })) satisfies InventoryLog[];
-      setInventoryLogs((current) => [...logs, ...current].slice(0, 80));
-    }
-
     setOrders(
       orders.map((order) =>
         order.id === orderId
           ? {
               ...order,
               status,
-              inventoryDeducted: needsDeduction ? true : needsRestore ? false : order.inventoryDeducted,
             }
           : order,
       ),
@@ -1579,33 +1695,6 @@ function AdminDashboard({
   function deleteOrder(orderId: string) {
     setOrders(orders.filter((order) => order.id !== orderId));
   }
-
-  function adjustStock(productId: string, quantity: number, reason: string) {
-    const product = products.find((entry) => entry.id === productId);
-    if (!product) return;
-    const nextStock = product.stock + quantity;
-    if (nextStock < 0) {
-      window.alert('Stock cannot go below zero.');
-      return;
-    }
-
-    setProducts(products.map((entry) => (entry.id === productId ? { ...entry, stock: nextStock } : entry)));
-    const log: InventoryLog = {
-      id: crypto.randomUUID(),
-      productName: product.name,
-      quantity,
-      type: 'manual_adjustment',
-      reason,
-      createdAt: new Date().toISOString(),
-    };
-    setInventoryLogs((current) =>
-      [log, ...current].slice(0, 80),
-    );
-  }
-
-  useEffect(() => {
-    window.localStorage.setItem(inventoryLogKey, JSON.stringify(inventoryLogs));
-  }, [inventoryLogs]);
 
   return (
     <main className="admin-shell">
@@ -1635,7 +1724,6 @@ function AdminDashboard({
           {tab === 'overview' && <OverviewAdmin orders={orders} products={products} updateOrderStatus={updateOrderStatus} onDelete={(order) => deleteOrder(order.id)} />}
           {tab === 'orders' && <OrderManagement orders={orders} updateOrderStatus={updateOrderStatus} onDelete={deleteOrder} />}
           {tab === 'products' && <ProductAdmin products={products} setProducts={setProducts} />}
-          {tab === 'inventory' && <InventoryAdmin products={products} logs={inventoryLogs} onAdjustStock={adjustStock} />}
           {tab === 'reports' && <ReportsAdmin orders={orders} products={products} />}
           {tab === 'settings' && <SettingsAdmin store={store} setStore={setStore} />}
         </section>
@@ -1664,7 +1752,7 @@ function OverviewAdmin({
   const cancelled = todayOrders.filter((order) => order.status === 'Cancelled').length;
   const cashSales = revenueOrders.filter((order) => order.paymentMethod === 'cash').reduce((sum, order) => sum + order.total, 0);
   const gcashSales = revenueOrders.filter((order) => order.paymentMethod !== 'cash').reduce((sum, order) => sum + order.total, 0);
-  const lowStock = products.filter((product) => product.available && product.stock <= 10);
+  const unavailableProducts = products.filter((product) => !product.available);
   const bestSellers = productSalesRows(orders).slice(0, 4);
   const orderTypeRows = ['dine_in', 'pickup', 'delivery'].map((type) => ({
     label: displayOrderType(type as OrderType),
@@ -1677,7 +1765,7 @@ function OverviewAdmin({
         <div>
           <span>Store pulse</span>
           <h2>Today&apos;s sales dashboard</h2>
-          <p>Live numbers from saved orders and product stock. Revenue excludes pending, cancelled, and refunded orders.</p>
+          <p>Live numbers from saved orders and menu availability. Revenue excludes pending, cancelled, and refunded orders.</p>
         </div>
         <div className="hero-sales-card">
           <small>Sales today</small>
@@ -1692,7 +1780,7 @@ function OverviewAdmin({
         <Metric label="Preparing" value={preparing.toString()} icon={<Truck size={18} />} tone="gold" />
         <Metric label="Completed" value={completed.toString()} icon={<CheckCircle2 size={18} />} tone="green" />
         <Metric label="Cancelled" value={cancelled.toString()} icon={<Trash2 size={18} />} tone="muted" />
-        <Metric label="Low stock" value={lowStock.length.toString()} icon={<Package size={18} />} tone="red" />
+        <Metric label="Unavailable items" value={unavailableProducts.length.toString()} icon={<Package size={18} />} tone="muted" />
       </div>
 
       <div className="overview-grid">
@@ -1745,19 +1833,19 @@ function OverviewAdmin({
         <section className="insight-card">
           <div className="insight-title">
             <Package size={18} />
-            <h3>Low-stock alerts</h3>
+            <h3>Unavailable menu items</h3>
           </div>
           <div className="rank-list compact">
-            {lowStock.length > 0 ? (
-              lowStock.slice(0, 5).map((product) => (
+            {unavailableProducts.length > 0 ? (
+              unavailableProducts.slice(0, 5).map((product) => (
                 <div key={product.id}>
-                  <span>{product.stock}</span>
+                  <span>Off</span>
                   <strong>{product.name}</strong>
                   <small>{product.category}</small>
                 </div>
               ))
             ) : (
-              <p>All available products have healthy stock.</p>
+              <p>All menu items are currently available.</p>
             )}
           </div>
         </section>
@@ -1817,10 +1905,40 @@ function OrderManagement({
   const [payment, setPayment] = useState('all');
   const [selectedOrder, setSelectedOrder] = useState<Order | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Order | null>(null);
+  const statusQuickFilters = [
+    { label: 'Pending', value: 'Pending', tone: 'pending', icon: Clock3, match: (order: Order) => order.status === 'Pending' },
+    { label: 'Confirmed', value: 'Confirmed', tone: 'confirmed', icon: CheckCircle2, match: (order: Order) => order.status === 'Confirmed' },
+    { label: 'Preparing', value: 'Preparing', tone: 'preparing', icon: Truck, match: (order: Order) => order.status === 'Preparing' },
+    {
+      label: 'Ready',
+      value: 'ready',
+      tone: 'ready-for-pickup',
+      icon: CheckCircle2,
+      match: (order: Order) => ['Ready for Pickup', 'Ready to Serve', 'Out for Delivery'].includes(order.status),
+    },
+    { label: 'Completed', value: 'Completed', tone: 'completed', icon: CheckCircle2, match: (order: Order) => order.status === 'Completed' },
+    {
+      label: 'Cancelled',
+      value: 'cancelled',
+      tone: 'cancelled',
+      icon: Trash2,
+      match: (order: Order) => ['Cancelled', 'Refunded'].includes(order.status),
+    },
+  ] satisfies {
+    label: string;
+    value: string;
+    tone: string;
+    icon: typeof Clock3;
+    match: (order: Order) => boolean;
+  }[];
   const filteredOrders = orders.filter((order) => {
     const normalizedSearch = search.trim().toLowerCase();
     const paymentMatch = payment === 'all' || order.paymentMethod === payment;
-    const statusMatch = status === 'all' || order.status === status;
+    const statusMatch =
+      status === 'all' ||
+      order.status === status ||
+      (status === 'ready' && ['Ready for Pickup', 'Ready to Serve', 'Out for Delivery'].includes(order.status)) ||
+      (status === 'cancelled' && ['Cancelled', 'Refunded'].includes(order.status));
     const searchMatch =
       !normalizedSearch ||
       [order.orderNumber, order.details.name, order.details.mobile, order.details.email ?? ''].some((value) =>
@@ -1853,11 +1971,28 @@ function OrderManagement({
         <Metric label="Pending" value={orders.filter((order) => order.status === 'Pending').length.toString()} />
         <Metric label="Delivery" value={orders.filter((order) => order.orderType === 'delivery').length.toString()} />
       </div>
+      <div className="status-overview-row" aria-label="Order status shortcuts">
+        {statusQuickFilters.map((item) => {
+          const Icon = item.icon;
+          const count = orders.filter(item.match).length;
+          return (
+            <button
+              className={status === item.value ? `status-summary-card active status-${item.tone}` : `status-summary-card status-${item.tone}`}
+              onClick={() => setStatus(status === item.value ? 'all' : item.value)}
+              key={item.label}
+            >
+              <Icon size={17} />
+              <span>{item.label}</span>
+              <strong>{count}</strong>
+            </button>
+          );
+        })}
+      </div>
       <div className="filter-row order-filter-row">
         <input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search order number, customer, mobile, email" />
         <select value={status} onChange={(event) => setStatus(event.target.value)}>
           <option value="all">All statuses</option>
-          {orderStatuses.map((orderStatus) => (
+          {['Pending', 'Confirmed', 'Preparing', 'Ready for Pickup', 'Ready to Serve', 'Out for Delivery', 'Completed', 'Cancelled', 'Refunded'].map((orderStatus) => (
             <option value={orderStatus} key={orderStatus}>
               {orderStatus}
             </option>
@@ -1910,8 +2045,11 @@ function OrderTable({
           </tr>
         </thead>
         <tbody>
-          {orders.map((order) => (
-            <tr key={order.id}>
+          {orders.map((order) => {
+            const editableStatuses = statusesForOrderType(order.orderType);
+            const currentStatusIsEditable = editableStatuses.includes(order.status);
+            return (
+            <tr className={`order-row status-row-${statusClassName(order.status)}`} key={order.id}>
               <td>
                 <strong>{order.orderNumber}</strong>
                 <small>{new Date(order.createdAt).toLocaleString('en-PH', { timeZone: 'Asia/Manila' })}</small>
@@ -1927,28 +2065,40 @@ function OrderTable({
               </td>
               <td>{peso.format(order.total)}</td>
               <td>
-                <select value={order.status} onChange={(event) => updateOrderStatus(order.id, event.target.value as OrderStatus)}>
-                  {orderStatuses.map((status) => (
-                    <option key={status}>{status}</option>
-                  ))}
-                </select>
+                <div className="status-control">
+                  <span className={`status-pill status-${statusClassName(order.status)}`}>{order.status}</span>
+                  <label className={`status-select-shell status-${statusClassName(order.status)}`}>
+                    <span className="status-dot" aria-hidden="true" />
+                    <select
+                      className="status-select"
+                      value={currentStatusIsEditable ? order.status : ''}
+                      onChange={(event) => updateOrderStatus(order.id, event.target.value as OrderStatus)}
+                      aria-label={`Update ${order.orderNumber} status`}
+                    >
+                      {!currentStatusIsEditable && <option value="">Choose next status</option>}
+                      {editableStatuses.map((statusOption) => (
+                        <option key={statusOption}>{statusOption}</option>
+                    ))}
+                    </select>
+                  </label>
+                </div>
               </td>
               <td>
                 <div className="order-actions">
                   {onView && (
-                    <button className="secondary-button" onClick={() => onView(order)}>
-                      View
+                    <button className="secondary-button order-action-button view-action" onClick={() => onView(order)}>
+                      <Eye size={15} /> View
                     </button>
                   )}
                   {onDelete && (
-                    <button className="danger-button" onClick={() => onDelete(order)}>
-                      Delete
+                    <button className="danger-button order-action-button" onClick={() => onDelete(order)}>
+                      <Trash2 size={15} /> Delete
                     </button>
                   )}
                 </div>
               </td>
             </tr>
-          ))}
+          )})}
         </tbody>
       </table>
     </div>
@@ -2038,7 +2188,7 @@ const emptyProductDraft: Omit<Product, 'id' | 'variants' | 'addons'> = {
   image: 'https://images.unsplash.com/photo-1645696301019-35adcc18fc21?auto=format&fit=crop&w=900&q=80',
   regularPrice: 0,
   promoPrice: undefined,
-  stock: 0,
+  stock: 999,
   available: true,
   featured: false,
 };
@@ -2082,7 +2232,7 @@ function ProductAdmin({ products, setProducts }: { products: Product[]; setProdu
       category: draft.category.trim(),
       promoPrice: draft.promoPrice && draft.promoPrice > 0 ? draft.promoPrice : undefined,
       regularPrice: Math.max(0, draft.regularPrice),
-      stock: Math.max(0, Math.round(draft.stock)),
+      stock: draft.available ? Math.max(1, Math.round(draft.stock || 999)) : 0,
     };
 
     if (editingProduct) {
@@ -2184,15 +2334,6 @@ function ProductAdmin({ products, setProducts }: { products: Product[]; setProdu
                     min="0"
                     value={draft.promoPrice ?? ''}
                     onChange={(event) => setDraft({ ...draft, promoPrice: event.target.value ? Number(event.target.value) : undefined })}
-                  />
-                </label>
-                <label>
-                  Stock
-                  <input
-                    type="number"
-                    min="0"
-                    value={draft.stock}
-                    onChange={(event) => setDraft({ ...draft, stock: Number(event.target.value) })}
                   />
                 </label>
                 <div className="product-switches">

@@ -1,0 +1,17 @@
+project_id = "barangay-bistro-ordering"
+
+[api]
+enabled = true
+schemas = ["public", "storage"]
+extra_search_path = ["public", "extensions"]
+
+[auth]
+enabled = true
+site_url = "http://127.0.0.1:5173"
+additional_redirect_urls = ["http://localhost:5173"]
+
+[functions.create-xendit-payment]
+verify_jwt = true
+
+[functions.xendit-webhook]
+verify_jwt = false
